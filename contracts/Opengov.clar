@@ -17,15 +17,24 @@
 (define-constant err-voting-closed (err u105))
 (define-constant err-already-voted (err u106))
 (define-constant err-insufficient-stake (err u107))
+(define-constant err-insufficient-funds (err u108))
+(define-constant err-payment-not-due (err u109))
+(define-constant err-payment-already-made (err u110))
+(define-constant err-invalid-payment-type (err u111))
+(define-constant err-budget-exceeded (err u112))
 
 (define-constant min-stake u1000000)
 (define-constant voting-period u1008)
 (define-constant milestone-statuses (list "pending" "in-progress" "completed" "delayed" "cancelled"))
+(define-constant payment-types (list "milestone" "recurring" "upfront" "final"))
+(define-constant payment-intervals (list "weekly" "monthly" "quarterly" "annual"))
 
 ;; data vars
 (define-data-var next-project-id uint u1)
 (define-data-var next-milestone-id uint u1)
 (define-data-var next-vote-id uint u1)
+(define-data-var next-payment-id uint u1)
+(define-data-var next-budget-id uint u1)
 (define-data-var dao-treasury uint u0)
 
 ;; data maps
@@ -94,6 +103,45 @@
   { watching: bool }
 )
 
+(define-map budget-allocations
+  { budget-id: uint }
+  {
+    project-id: uint,
+    recipient: principal,
+    total-amount: uint,
+    allocated-amount: uint,
+    remaining-amount: uint,
+    payment-type: (string-ascii 9),
+    payment-interval: (string-ascii 9),
+    next-payment-block: uint,
+    status: (string-ascii 20),
+    created-block: uint
+  }
+)
+
+(define-map payment-schedules
+  { payment-id: uint }
+  {
+    budget-id: uint,
+    amount: uint,
+    due-block: uint,
+    paid-block: (optional uint),
+    status: (string-ascii 20),
+    payment-type: (string-ascii 9)
+  }
+)
+
+(define-map budget-expenditures
+  { project-id: uint }
+  {
+    total-budget: uint,
+    allocated-budget: uint,
+    spent-budget: uint,
+    remaining-budget: uint,
+    last-updated: uint
+  }
+)
+
 ;; public functions
 
 (define-public (create-project (name (string-ascii 100)) (description (string-ascii 500)) (budget uint) (duration uint))
@@ -114,6 +162,16 @@
         status: "active",
         creator: tx-sender,
         total-milestones: u0
+      }
+    )
+    (map-set budget-expenditures
+      { project-id: project-id }
+      {
+        total-budget: budget,
+        allocated-budget: u0,
+        spent-budget: u0,
+        remaining-budget: budget,
+        last-updated: stacks-block-height
       }
     )
     (var-set next-project-id (+ project-id u1))
@@ -279,6 +337,142 @@
   )
 )
 
+(define-public (allocate-budget (project-id uint) (recipient principal) (amount uint) (payment-type (string-ascii 9)) (payment-interval (string-ascii 9)))
+  (let
+    (
+      (budget-id (var-get next-budget-id))
+      (project (unwrap! (map-get? projects { project-id: project-id }) err-not-found))
+      (expenditures (unwrap! (map-get? budget-expenditures { project-id: project-id }) err-not-found))
+      (new-allocated (+ (get allocated-budget expenditures) amount))
+    )
+    (asserts! (is-eq (get creator project) tx-sender) err-unauthorized)
+    (asserts! (<= new-allocated (get total-budget expenditures)) err-budget-exceeded)
+    (asserts! (is-some (index-of payment-types payment-type)) err-invalid-payment-type)
+    
+    (map-set budget-allocations
+      { budget-id: budget-id }
+      {
+        project-id: project-id,
+        recipient: recipient,
+        total-amount: amount,
+        allocated-amount: amount,
+        remaining-amount: amount,
+        payment-type: payment-type,
+        payment-interval: payment-interval,
+        next-payment-block: (calculate-next-payment-block payment-interval),
+        status: "active",
+        created-block: stacks-block-height
+      }
+    )
+    
+    (map-set budget-expenditures
+      { project-id: project-id }
+      (merge expenditures {
+        allocated-budget: new-allocated,
+        remaining-budget: (- (get total-budget expenditures) new-allocated),
+        last-updated: stacks-block-height
+      })
+    )
+    
+    (var-set next-budget-id (+ budget-id u1))
+    (ok budget-id)
+  )
+)
+
+(define-public (create-payment-schedule (budget-id uint) (amount uint) (due-block uint))
+  (let
+    (
+      (payment-id (var-get next-payment-id))
+      (budget-allocation (unwrap! (map-get? budget-allocations { budget-id: budget-id }) err-not-found))
+    )
+    (asserts! (is-eq (get recipient budget-allocation) tx-sender) err-unauthorized)
+    (asserts! (<= amount (get remaining-amount budget-allocation)) err-insufficient-funds)
+    
+    (map-set payment-schedules
+      { payment-id: payment-id }
+      {
+        budget-id: budget-id,
+        amount: amount,
+        due-block: due-block,
+        paid-block: none,
+        status: "pending",
+        payment-type: (get payment-type budget-allocation)
+      }
+    )
+    
+    (var-set next-payment-id (+ payment-id u1))
+    (ok payment-id)
+  )
+)
+
+(define-public (process-payment (payment-id uint))
+  (let
+    (
+      (payment (unwrap! (map-get? payment-schedules { payment-id: payment-id }) err-not-found))
+      (budget-allocation (unwrap! (map-get? budget-allocations { budget-id: (get budget-id payment) }) err-not-found))
+      (expenditures (unwrap! (map-get? budget-expenditures { project-id: (get project-id budget-allocation) }) err-not-found))
+      (payment-amount (get amount payment))
+    )
+    (asserts! (>= stacks-block-height (get due-block payment)) err-payment-not-due)
+    (asserts! (is-eq (get status payment) "pending") err-payment-already-made)
+    (asserts! (>= (var-get dao-treasury) payment-amount) err-insufficient-funds)
+    
+    (try! (as-contract (stx-transfer? payment-amount tx-sender (get recipient budget-allocation))))
+    
+    (map-set payment-schedules
+      { payment-id: payment-id }
+      (merge payment {
+        paid-block: (some stacks-block-height),
+        status: "completed"
+      })
+    )
+    
+    (map-set budget-allocations
+      { budget-id: (get budget-id payment) }
+      (merge budget-allocation {
+        remaining-amount: (- (get remaining-amount budget-allocation) payment-amount)
+      })
+    )
+    
+    (map-set budget-expenditures
+      { project-id: (get project-id budget-allocation) }
+      (merge expenditures {
+        spent-budget: (+ (get spent-budget expenditures) payment-amount),
+        remaining-budget: (- (get remaining-budget expenditures) payment-amount),
+        last-updated: stacks-block-height
+      })
+    )
+    
+    (var-set dao-treasury (- (var-get dao-treasury) payment-amount))
+    (ok true)
+  )
+)
+
+(define-public (withdraw-unallocated-budget (project-id uint) (amount uint))
+  (let
+    (
+      (project (unwrap! (map-get? projects { project-id: project-id }) err-not-found))
+      (expenditures (unwrap! (map-get? budget-expenditures { project-id: project-id }) err-not-found))
+    )
+    (asserts! (is-eq (get creator project) tx-sender) err-unauthorized)
+    (asserts! (<= amount (get remaining-budget expenditures)) err-insufficient-funds)
+    
+    (try! (as-contract (stx-transfer? amount tx-sender tx-sender)))
+    
+    (map-set budget-expenditures
+      { project-id: project-id }
+      (merge expenditures {
+        total-budget: (- (get total-budget expenditures) amount),
+        remaining-budget: (- (get remaining-budget expenditures) amount),
+        last-updated: stacks-block-height
+      })
+    )
+    
+    (var-set dao-treasury (- (var-get dao-treasury) amount))
+    (ok true)
+  )
+)
+
 ;; read only functions
 
 (define-read-only (get-project (project-id uint))
@@ -321,6 +515,26 @@
   (var-get next-vote-id)
 )
 
+(define-read-only (get-budget-allocation (budget-id uint))
+  (map-get? budget-allocations { budget-id: budget-id })
+)
+
+(define-read-only (get-payment-schedule (payment-id uint))
+  (map-get? payment-schedules { payment-id: payment-id })
+)
+
+(define-read-only (get-budget-expenditures (project-id uint))
+  (map-get? budget-expenditures { project-id: project-id })
+)
+
+(define-read-only (get-next-payment-id)
+  (var-get next-payment-id)
+)
+
+(define-read-only (get-next-budget-id)
+  (var-get next-budget-id)
+)
+
 (define-read-only (calculate-vote-result (vote-id uint))
   (let
     (
@@ -344,4 +558,21 @@
 
 (define-private (is-valid-status (status (string-ascii 11)))
   (is-some (index-of milestone-statuses status))
+)
+
+(define-private (calculate-next-payment-block (interval (string-ascii 9)))
+  (+ stacks-block-height
+    (if (is-eq interval "weekly") u1008
+    (if (is-eq interval "monthly") u4320
+    (if (is-eq interval "quarterly") u12960
+    (if (is-eq interval "annual") u52560
+    u1008)))))
+)
+
+(define-private (is-valid-payment-type (payment-type (string-ascii 9)))
+  (is-some (index-of payment-types payment-type))
+)
+
+(define-private (is-valid-payment-interval (interval (string-ascii 9)))
+  (is-some (index-of payment-intervals interval))
 )
