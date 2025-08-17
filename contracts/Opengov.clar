@@ -22,12 +22,21 @@
 (define-constant err-payment-already-made (err u110))
 (define-constant err-invalid-payment-type (err u111))
 (define-constant err-budget-exceeded (err u112))
+(define-constant err-contractor-not-found (err u113))
+(define-constant err-contractor-blacklisted (err u114))
+(define-constant err-bid-not-found (err u115))
+(define-constant err-contractor-exists (err u116))
+(define-constant err-invalid-rating (err u117))
+(define-constant err-bid-expired (err u118))
+(define-constant err-not-qualified (err u119))
 
 (define-constant min-stake u1000000)
 (define-constant voting-period u1008)
 (define-constant milestone-statuses (list "pending" "in-progress" "completed" "delayed" "cancelled"))
 (define-constant payment-types (list "milestone" "recurring" "upfront" "final"))
 (define-constant payment-intervals (list "weekly" "monthly" "quarterly" "annual"))
+(define-constant contractor-statuses (list "pending" "verified" "active" "suspended" "blacklisted"))
+(define-constant qualification-types (list "construction" "consulting" "technology" "legal" "engineering" "design"))
 
 ;; data vars
 (define-data-var next-project-id uint u1)
@@ -35,6 +44,8 @@
 (define-data-var next-vote-id uint u1)
 (define-data-var next-payment-id uint u1)
 (define-data-var next-budget-id uint u1)
+(define-data-var next-contractor-id uint u1)
+(define-data-var next-bid-id uint u1)
 (define-data-var dao-treasury uint u0)
 
 ;; data maps
@@ -139,6 +150,60 @@
     spent-budget: uint,
     remaining-budget: uint,
     last-updated: uint
+  }
+)
+
+(define-map contractors
+  { contractor-id: uint }
+  {
+    name: (string-ascii 100),
+    business-address: (string-ascii 200),
+    contact-info: (string-ascii 150),
+    license-number: (string-ascii 50),
+    qualification-type: (string-ascii 12),
+    registration-block: uint,
+    status: (string-ascii 11),
+    total-rating: uint,
+    rating-count: uint,
+    completed-projects: uint,
+    owner: principal
+  }
+)
+
+(define-map contractor-bids
+  { bid-id: uint }
+  {
+    project-id: uint,
+    contractor-id: uint,
+    bid-amount: uint,
+    proposal-description: (string-ascii 500),
+    estimated-completion: uint,
+    submission-block: uint,
+    expiry-block: uint,
+    status: (string-ascii 10),
+    selected: bool
+  }
+)
+
+(define-map contractor-ratings
+  { project-id: uint, contractor-id: uint }
+  {
+    rating: uint,
+    feedback: (string-ascii 300),
+    completion-time: uint,
+    quality-score: uint,
+    rated-by: principal,
+    rating-block: uint
+  }
+)
+
+(define-map contractor-qualifications
+  { contractor-id: uint, qualification: (string-ascii 12) }
+  {
+    verified: bool,
+    verification-date: uint,
+    expiry-date: uint,
+    verification-authority: principal
   }
 )
 
@@ -473,6 +538,163 @@
   )
 )
 
+(define-public (register-contractor (name (string-ascii 100)) (business-address (string-ascii 200)) (contact-info (string-ascii 150)) (license-number (string-ascii 50)) (qualification-type (string-ascii 12)))
+  (let
+    (
+      (contractor-id (var-get next-contractor-id))
+    )
+    (asserts! (is-some (index-of qualification-types qualification-type)) err-not-qualified)
+    (asserts! (is-none (map-get? contractors { contractor-id: contractor-id })) err-contractor-exists)
+    
+    (map-set contractors
+      { contractor-id: contractor-id }
+      {
+        name: name,
+        business-address: business-address,
+        contact-info: contact-info,
+        license-number: license-number,
+        qualification-type: qualification-type,
+        registration-block: stacks-block-height,
+        status: "pending",
+        total-rating: u0,
+        rating-count: u0,
+        completed-projects: u0,
+        owner: tx-sender
+      }
+    )
+    
+    (var-set next-contractor-id (+ contractor-id u1))
+    (ok contractor-id)
+  )
+)
+
+(define-public (submit-bid (project-id uint) (contractor-id uint) (bid-amount uint) (proposal-description (string-ascii 500)) (estimated-completion uint))
+  (let
+    (
+      (bid-id (var-get next-bid-id))
+      (contractor (unwrap! (map-get? contractors { contractor-id: contractor-id }) err-contractor-not-found))
+      (project (unwrap! (map-get? projects { project-id: project-id }) err-not-found))
+      (expiry-block (+ stacks-block-height u1440))
+    )
+    (asserts! (is-eq (get owner contractor) tx-sender) err-unauthorized)
+    (asserts! (not (is-eq (get status contractor) "blacklisted")) err-contractor-blacklisted)
+    (asserts! (not (is-eq (get status contractor) "suspended")) err-contractor-blacklisted)
+    
+    (map-set contractor-bids
+      { bid-id: bid-id }
+      {
+        project-id: project-id,
+        contractor-id: contractor-id,
+        bid-amount: bid-amount,
+        proposal-description: proposal-description,
+        estimated-completion: estimated-completion,
+        submission-block: stacks-block-height,
+        expiry-block: expiry-block,
+        status: "submitted",
+        selected: false
+      }
+    )
+    
+    (var-set next-bid-id (+ bid-id u1))
+    (ok bid-id)
+  )
+)
+
+(define-public (select-contractor-bid (bid-id uint))
+  (let
+    (
+      (bid (unwrap! (map-get? contractor-bids { bid-id: bid-id }) err-bid-not-found))
+      (project (unwrap! (map-get? projects { project-id: (get project-id bid) }) err-not-found))
+    )
+    (asserts! (is-eq (get creator project) tx-sender) err-unauthorized)
+    (asserts! (< stacks-block-height (get expiry-block bid)) err-bid-expired)
+    (asserts! (is-eq (get status bid) "submitted") err-bid-not-found)
+    
+    (map-set contractor-bids
+      { bid-id: bid-id }
+      (merge bid {
+        status: "accepted",
+        selected: true
+      })
+    )
+    (ok true)
+  )
+)
+
+(define-public (rate-contractor (project-id uint) (contractor-id uint) (rating uint) (feedback (string-ascii 300)) (completion-time uint) (quality-score uint))
+  (let
+    (
+      (project (unwrap! (map-get? projects { project-id: project-id }) err-not-found))
+      (contractor (unwrap! (map-get? contractors { contractor-id: contractor-id }) err-contractor-not-found))
+      (new-total-rating (+ (get total-rating contractor) rating))
+      (new-rating-count (+ (get rating-count contractor) u1))
+    )
+    (asserts! (is-eq (get creator project) tx-sender) err-unauthorized)
+    (asserts! (and (>= rating u1) (<= rating u5)) err-invalid-rating)
+    (asserts! (and (>= quality-score u1) (<= quality-score u5)) err-invalid-rating)
+    (asserts! (is-none (map-get? contractor-ratings { project-id: project-id, contractor-id: contractor-id })) err-already-exists)
+    
+    (map-set contractor-ratings
+      { project-id: project-id, contractor-id: contractor-id }
+      {
+        rating: rating,
+        feedback: feedback,
+        completion-time: completion-time,
+        quality-score: quality-score,
+        rated-by: tx-sender,
+        rating-block: stacks-block-height
+      }
+    )
+    
+    (map-set contractors
+      { contractor-id: contractor-id }
+      (merge contractor {
+        total-rating: new-total-rating,
+        rating-count: new-rating-count,
+        completed-projects: (+ (get completed-projects contractor) u1)
+      })
+    )
+    (ok true)
+  )
+)
+
+(define-public (update-contractor-status (contractor-id uint) (new-status (string-ascii 11)))
+  (let
+    (
+      (contractor (unwrap! (map-get? contractors { contractor-id: contractor-id }) err-contractor-not-found))
+    )
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (asserts! (is-some (index-of contractor-statuses new-status)) err-invalid-rating)
+    
+    (map-set contractors
+      { contractor-id: contractor-id }
+      (merge contractor { status: new-status })
+    )
+    (ok true)
+  )
+)
+
+(define-public (verify-contractor-qualification (contractor-id uint) (qualification (string-ascii 12)) (expiry-date uint))
+  (let
+    (
+      (contractor (unwrap! (map-get? contractors { contractor-id: contractor-id }) err-contractor-not-found))
+    )
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (asserts! (is-some (index-of qualification-types qualification)) err-not-qualified)
+    
+    (map-set contractor-qualifications
+      { contractor-id: contractor-id, qualification: qualification }
+      {
+        verified: true,
+        verification-date: stacks-block-height,
+        expiry-date: expiry-date,
+        verification-authority: tx-sender
+      }
+    )
+    (ok true)
+  )
+)
+
 ;; read only functions
 
 (define-read-only (get-project (project-id uint))
@@ -535,6 +757,43 @@
   (var-get next-budget-id)
 )
 
+(define-read-only (get-contractor (contractor-id uint))
+  (map-get? contractors { contractor-id: contractor-id })
+)
+
+(define-read-only (get-contractor-bid (bid-id uint))
+  (map-get? contractor-bids { bid-id: bid-id })
+)
+
+(define-read-only (get-contractor-rating (project-id uint) (contractor-id uint))
+  (map-get? contractor-ratings { project-id: project-id, contractor-id: contractor-id })
+)
+
+(define-read-only (get-contractor-qualification (contractor-id uint) (qualification (string-ascii 12)))
+  (map-get? contractor-qualifications { contractor-id: contractor-id, qualification: qualification })
+)
+
+(define-read-only (get-next-contractor-id)
+  (var-get next-contractor-id)
+)
+
+(define-read-only (get-next-bid-id)
+  (var-get next-bid-id)
+)
+
+(define-read-only (calculate-contractor-average-rating (contractor-id uint))
+  (let
+    (
+      (contractor (unwrap! (map-get? contractors { contractor-id: contractor-id }) err-contractor-not-found))
+      (total-rating (get total-rating contractor))
+      (rating-count (get rating-count contractor))
+    )
+    (if (> rating-count u0)
+      (ok (/ total-rating rating-count))
+      (ok u0))
+  )
+)
+
 (define-read-only (calculate-vote-result (vote-id uint))
   (let
     (
@@ -576,3 +835,25 @@
 (define-private (is-valid-payment-interval (interval (string-ascii 9)))
   (is-some (index-of payment-intervals interval))
 )
+
+(define-private (is-valid-contractor-status (status (string-ascii 11)))
+  (is-some (index-of contractor-statuses status))
+)
+
+(define-private (is-valid-qualification-type (qualification (string-ascii 12)))
+  (is-some (index-of qualification-types qualification))
+)
+
+(define-private (is-contractor-qualified (contractor-id uint) (qualification (string-ascii 12)))
+  (let
+    (
+      (contractor-qual (map-get? contractor-qualifications { contractor-id: contractor-id, qualification: qualification }))
+    )
+    (match contractor-qual
+      qual (and (get verified qual) (> (get expiry-date qual) stacks-block-height))
+      false
+    )
+  )
+)
+
+
